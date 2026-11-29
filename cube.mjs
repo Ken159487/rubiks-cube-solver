@@ -65,6 +65,22 @@ export class Cube {
     return new Cube(this);
   }
 
+  /** The inverse cube: composing this cube with its inverse gives solved.
+   * cp/ep invert as permutations; co/eo invert as orientations
+   * (co negated mod 3, eo unchanged mod 2 since -x == x). */
+  inverse() {
+    const c = new Cube();
+    for (let i = 0; i < 8; i++) {
+      c.cp[this.cp[i]] = i;
+      c.co[this.cp[i]] = (3 - this.co[i]) % 3;
+    }
+    for (let i = 0; i < 12; i++) {
+      c.ep[this.ep[i]] = i;
+      c.eo[this.ep[i]] = this.eo[i];
+    }
+    return c;
+  }
+
   /** This cube times `m` (a BASIC turn or any cube), restricted to the corners. */
   cornerMultiply(m) {
     const cp = new Array(8);
@@ -161,6 +177,15 @@ export class Cube {
 
 /** The name of move number m: U, U2, U', R, ... */
 export const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
+
+/** The inverse of move number m (same face, quarter turns swap direction, half turn unchanged). */
+export const invertMove = (m) => {
+  const p = m % 3;
+  return (m / 3 | 0) * 3 + (p === 0 ? 2 : p === 2 ? 0 : 1);
+};
+
+/** The inverse of a move list: reverse order, invert each move. */
+export const invertMoves = (moves) => moves.map(invertMove).reverse();
 
 /** A move string (moves separated by white space) as move numbers, or null when a token is no move. */
 export function parseMoves(text) {
