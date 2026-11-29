@@ -301,7 +301,7 @@ export function initTables() {
  * cubejs's solve does); otherwise it goes on for shorter ones until `nodes` are spent. {moves, nodes}; moves null when
  * none fits maxLength.
  */
-export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } = {}) {
+export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, d1Order = null, nodesPerD1 = null, greedy = false, greedy2 = false } = {}) {
   initTables();
   const flip0 = COORD.flip.get(cube);
   const twist0 = COORD.twist.get(cube);
@@ -317,6 +317,13 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
   let bestLen = maxLength + 1;
   let spent = 0;
   let stop = false;
+  // Per-d1-level node cap: when set, a level stops once spent passes
+  // levelLimit, and the search moves on to the next d1 instead of ending.
+  // This is what lets the search SKIP the exhaustive proof at small d1:
+  // the original loop must exhaust d1 = 0..12 (99.8% of nodes) before it
+  // ever reaches d1 = 13, where the good solutions live.
+  let levelLimit = Infinity;
+  let levelStop = false;
 
   const dist1 = (flip, twist, slice) => Math.max(T.sliceFlip[N_SLICE1 * flip + slice], T.sliceTwist[N_SLICE1 * twist + slice]);
   const dist2 = (urtodf, urftodlf, frtobr, parity) =>
@@ -367,9 +374,106 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
     }
   }
 
+  // Scratch for greedy phase-1 ordering: per depth (0..63), up to 18
+  // candidates, each 5 int32s [move, childDist1, childFlip, childTwist,
+  // childSlice]. Depth-indexed so recursion never clobbers a live row.
+  // Single-threaded, so one buffer per solve() call is safe.
+  const GSCR = new Int32Array(64 * 18 * 5);
+
   function phase1(depth, togo, flip, twist, slice, last) {
     if (++spent > nodes) {
       stop = true;
+      return;
+    }
+    if (spent > levelLimit) {
+      levelStop = true;
+      return;
+    }
+    if (togo === 0) {
+      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
+      return;
+    }
+    if (dist1(flip, twist, slice) > togo) return;
+    if (greedy) {
+      phase1g(depth, togo, flip, twist, slice, last);
+      return;
+    }
+    const next = NEXT1[last];
+    for (let k = 0; k < next.length; k++) {
+      const m = next[k];
+      path[depth] = m;
+      phase1(depth + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0, (m / 3) | 0);
+      if (stop || levelStop) return;
+    }
+  }
+
+  // Greedy phase-1: try moves that reduce dist1 (distance to the subgroup)
+  // first, so the DFS reaches good subgroup entries early and bestLen drops
+  // sooner (which then prunes harder). Child coordinates are computed once
+  // into the scratch buffer and reused by the recursive call, so the
+  // ordering costs no recomputation. Rows are insertion-sorted by child
+  // dist1 ascending (stable: ties keep face order).
+  function phase1g(depth, togo, flip, twist, slice, last) {
+    const next = NEXT1[last];
+    const base = depth * 18 * 5;
+    let n = 0;
+    for (let k = 0; k < next.length; k++) {
+      const m = next[k];
+      const fc = T.flip[flip * 18 + m];
+      const tc = T.twist[twist * 18 + m];
+      const sc = (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0;
+      const d1c = Math.max(T.sliceFlip[N_SLICE1 * fc + sc], T.sliceTwist[N_SLICE1 * tc + sc]);
+      const o = base + n * 5;
+      GSCR[o] = m; GSCR[o + 1] = d1c; GSCR[o + 2] = fc; GSCR[o + 3] = tc; GSCR[o + 4] = sc;
+      n++;
+    }
+    for (let i = 1; i < n; i++) {
+      const oi = base + i * 5;
+      const d1i = GSCR[oi + 1];
+      if (d1i >= GSCR[oi - 5 + 1]) continue;
+      const m0 = GSCR[oi], d0 = d1i, f0 = GSCR[oi + 2], t0 = GSCR[oi + 3], s0 = GSCR[oi + 4];
+      let j = i - 1;
+      while (j >= 0 && GSCR[base + j * 5 + 1] > d0) {
+        const oj = base + j * 5, oj1 = oj + 5;
+        GSCR[oj1] = GSCR[oj]; GSCR[oj1 + 1] = GSCR[oj + 1]; GSCR[oj1 + 2] = GSCR[oj + 2]; GSCR[oj1 + 3] = GSCR[oj + 3]; GSCR[oj1 + 4] = GSCR[oj + 4];
+        j--;
+      }
+      const oj = base + (j + 1) * 5;
+      GSCR[oj] = m0; GSCR[oj + 1] = d0; GSCR[oj + 2] = f0; GSCR[oj + 3] = t0; GSCR[oj + 4] = s0;
+    }
+    for (let k = 0; k < n; k++) {
+      const o = base + k * 5;
+      const m = GSCR[o];
+      path[depth] = m;
+      phase1(depth + 1, togo - 1, GSCR[o + 2], GSCR[o + 3], GSCR[o + 4], (m / 3) | 0);
+      if (stop || levelStop) return;
+    }
+  }
+
+  // Scratch for projected-distance greedy ordering: per depth, up to 18
+  // candidates, each 10 int32s [move, H, flip, twist, slice, frtobr,
+  // urftodlf, urtoul, ubtodf, parity]. Depth-indexed, single-threaded.
+  const HSCR = new Int32Array(64 * 18 * 10);
+
+  // Projected phase-2 distance: the phase-2 tables looked up with a
+  // state's coordinates, even when the state is not yet in the subgroup.
+  // It measures how close the permutation coordinates are to solved,
+  // ignoring orientation — a heuristic for ordering only, never for
+  // pruning (it is not admissible, and pruning with it could cut the
+  // optimal solution). H = dist1 + dist2proj estimates total remaining.
+  const dist2proj = (urtodf, urftodlf, frtobr, parity) => dist2(urtodf, urftodlf, frtobr, parity);
+
+  // Greedy phase-1 by projected total (dist1 + dist2proj). Orders moves so
+  // the DFS visits prefixes whose subgroup entry is likely to have a small
+  // phase-2 distance first — the quantity the plain dist1 ordering cannot
+  // see. Tracks the extra phase-2 coordinates through the recursion.
+  function phase1h(depth, togo, flip, twist, slice, frtobr, urftodlf, urtoul, ubtodf, parity, last) {
+    if (++spent > nodes) {
+      stop = true;
+      return;
+    }
+    if (spent > levelLimit) {
+      levelStop = true;
       return;
     }
     if (togo === 0) {
@@ -378,14 +482,76 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
     }
     if (dist1(flip, twist, slice) > togo) return;
     const next = NEXT1[last];
+    const base = depth * 18 * 10;
+    let n = 0;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
+      const fc = T.flip[flip * 18 + m];
+      const tc = T.twist[twist * 18 + m];
+      const sc = (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0;
+      const fb = T.FRtoBR[frtobr * 18 + m];
+      const uf = T.URFtoDLF[urftodlf * 18 + m];
+      const uu = T.URtoUL[urtoul * 18 + m];
+      const ub = T.UBtoDF[ubtodf * 18 + m];
+      const pa = PARITY_MOVE[parity][m];
+      const ud = T.merge[uu * 336 + ub];
+      const d1c = Math.max(T.sliceFlip[N_SLICE1 * fc + sc], T.sliceTwist[N_SLICE1 * tc + sc]);
+      const h = d1c + dist2proj(ud, uf, fb, pa);
+      const o = base + n * 10;
+      HSCR[o] = m; HSCR[o + 1] = h; HSCR[o + 2] = fc; HSCR[o + 3] = tc; HSCR[o + 4] = sc;
+      HSCR[o + 5] = fb; HSCR[o + 6] = uf; HSCR[o + 7] = uu; HSCR[o + 8] = ub; HSCR[o + 9] = pa;
+      n++;
+    }
+    for (let i = 1; i < n; i++) {
+      const oi = base + i * 10;
+      const hi = HSCR[oi + 1];
+      if (hi >= HSCR[oi - 10 + 1]) continue;
+      const row = [HSCR[oi], hi, HSCR[oi + 2], HSCR[oi + 3], HSCR[oi + 4], HSCR[oi + 5], HSCR[oi + 6], HSCR[oi + 7], HSCR[oi + 8], HSCR[oi + 9]];
+      let j = i - 1;
+      while (j >= 0 && HSCR[base + j * 10 + 1] > hi) {
+        const oj = base + j * 10, oj1 = oj + 10;
+        for (let q = 0; q < 10; q++) HSCR[oj1 + q] = HSCR[oj + q];
+        j--;
+      }
+      const oj = base + (j + 1) * 10;
+      for (let q = 0; q < 10; q++) HSCR[oj + q] = row[q];
+    }
+    for (let k = 0; k < n; k++) {
+      const o = base + k * 10;
+      const m = HSCR[o];
       path[depth] = m;
-      phase1(depth + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0, (m / 3) | 0);
-      if (stop) return;
+      phase1h(depth + 1, togo - 1, HSCR[o + 2], HSCR[o + 3], HSCR[o + 4], HSCR[o + 5], HSCR[o + 6], HSCR[o + 7], HSCR[o + 8], HSCR[o + 9], (m / 3) | 0);
+      if (stop || levelStop) return;
     }
   }
 
-  for (let d1 = 0; d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6);
+  // Dispatch: greedy2 uses the projected-distance search, otherwise phase1.
+  const runP1 = (d1) => greedy2
+    ? phase1h(0, d1, flip0, twist0, slice0, frtobr0, urftodlf0, urtoul0, ubtodf0, parity0, 6)
+    : phase1(0, d1, flip0, twist0, slice0, 6);
+
+  if (d1Order) {
+    // Restructured loop: try d1 in the given order (most promising first),
+    // each level capped at nodesPerD1 nodes. A level that hits its cap
+    // yields to the next d1; only the global node budget ends the search.
+    for (const d1 of d1Order) {
+      if (stop) break;
+      if (d1 >= bestLen) continue;
+      levelLimit = nodesPerD1 === null ? Infinity : spent + nodesPerD1;
+      levelStop = false;
+      runP1(d1);
+      if (stop) break;
+      levelStop = false;
+    }
+    // Fallback: the restructured order must never return no solution when
+    // one exists (the baseline guarantees a solution of <=22). If none was
+    // found, run the original ascending loop with the remaining budget.
+    if (best === null && !stop) {
+      levelLimit = Infinity;
+      for (let d1 = 0; d1 < bestLen && !stop; d1++) runP1(d1);
+    }
+  } else {
+    for (let d1 = 0; d1 < bestLen && !stop; d1++) runP1(d1);
+  }
   return { moves: best, nodes: Math.min(spent, nodes) };
 }
